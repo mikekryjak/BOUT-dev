@@ -254,6 +254,7 @@ private:
   PetscInt last_monitored_step{-1}; ///< Step last seen by PetscMonitor
   PetscInt snes_failures_seen{0};   ///< TS SNES failures already counted
   int outputs_done{0};     ///< Output steps written so far
+  bool rescale_pending{false}; ///< Rescale at the start of the next step
 
   bool save_jacobian; ///< Save Jacobian diagnostics to ``datadir``?
   bout::JacobianExportKind

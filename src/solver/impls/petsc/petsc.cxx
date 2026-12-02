@@ -128,8 +128,8 @@ PetscErrorCode pid_timestep(TS ts, PetscReal* newdt, void* ctx) {
 }
 
 // Called by TS before each step (not before retries within a step).
-// Saves the state at the start of the step, as SnesSolver copies snes_x
-// into x0.
+// Rescales the variables if PetscMonitor asked for it, then saves the state
+// at the start of the step, as SnesSolver does at the top of each step.
 PetscErrorCode petsc_prestep(TS ts) {
   PetscFunctionBegin;
   void* ctx = nullptr;
@@ -137,6 +137,14 @@ PetscErrorCode petsc_prestep(TS ts) {
   auto* s = static_cast<PetscSolver*>(ctx);
   Vec x = nullptr;
   PetscCall(TSGetSolution(ts, &x));
+  if (s->rescale_pending) {
+    // Done here, not in PetscMonitor, because TSMonitor locks the solution
+    // vector for reading
+    PetscCall(s->rescale(x));
+    s->change_since_rescale = 0.;
+    s->steps_since_rescale = 0;
+    s->rescale_pending = false;
+  }
   PetscCall(VecCopy(x, s->x0));
   PetscCall(TSGetTime(ts, &s->t0));
   s->solve_attempt = 0;
@@ -333,13 +341,11 @@ PetscErrorCode PetscMonitor(TS ts, PetscInt step, PetscReal t, Vec X, void* ctx)
   }
 
   // Rescale variables before the next step, as SnesSolver does at the top
-  // of each step
+  // of each step. petsc_prestep does it: X is locked for reading here.
   if (s->scale_vars
       and (s->change_since_rescale > s->rescale_threshold
            or s->steps_since_rescale == s->rescale_period)) {
-    PetscCall(s->rescale(X));
-    s->change_since_rescale = 0.;
-    s->steps_since_rescale = 0;
+    s->rescale_pending = true;
   }
 
   PetscFunctionReturn(PETSC_SUCCESS);
