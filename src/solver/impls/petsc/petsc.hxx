@@ -115,6 +115,14 @@ public:
   // Compute a time-step using the PID solver. For use with TSPSEUDO.
   friend PetscErrorCode pid_timestep(TS ts, PetscReal* newdt, void* ctx);
 
+  // Called by TS before each step: saves the state at the start of the step
+  friend PetscErrorCode petsc_prestep(TS ts);
+
+  // Called by SNES at the start of every nonlinear solve, retries included:
+  // sets the first guess as SnesSolver does (state at the start of the step,
+  // plus the linear predictor)
+  friend PetscErrorCode petsc_initial_guess(SNES snes, Vec x, void* ctx);
+
   /// Getter for the 2-norm of the last evaluation of the RHS function
   BoutReal residualNorm() const { return global_residual; }
 
@@ -127,7 +135,7 @@ public:
 private:
   /// Rescale state (u) so that all quantities are around 1. If
   /// quantities are near zero then RTOL is used.
-  PetscErrorCode rescale();
+  PetscErrorCode rescale(Vec x);
   /// Build and save a diagnostic Jacobian of the requested kind.
   void saveDiagnosticJacobian(bout::JacobianExportKind kind, Vec x_solver);
   /// Write the matrix and shared JSON metadata for one diagnostic Jacobian.
@@ -231,6 +239,21 @@ private:
 
   bool asinh_vars; ///< Evolve asinh(vars) to compress magnitudes while preserving signs
   const BoutReal asinh_scale = 1e-5; // Scale below which asinh response becomes ~linear
+
+  // State used to reproduce SnesSolver's step loop under TSPSEUDO
+  bool predictor;          ///< Start each solve from a linear extrapolation?
+  int max_snes_failures;   ///< Consecutive failed solves before aborting
+  Vec x0{nullptr};         ///< State at the start of the current step
+  BoutReal t0{0.0};        ///< Time at the start of the current step
+  Vec x1{nullptr};         ///< State at the start of the previous step
+  BoutReal time1{-1.0};    ///< Time of x1; negative until one step is done
+  Vec output_x{nullptr};   ///< Interpolated output state, solver coordinates
+  Vec output_phys{nullptr}; ///< Interpolated output state, physical variables
+  int solve_attempt{0};    ///< Nonlinear solves started in the current step
+  bool persist_jac_lag_off{false}; ///< Skip one reset of Jacobian persistence
+  PetscInt last_monitored_step{-1}; ///< Step last seen by PetscMonitor
+  PetscInt snes_failures_seen{0};   ///< TS SNES failures already counted
+  int outputs_done{0};     ///< Output steps written so far
 
   bool save_jacobian; ///< Save Jacobian diagnostics to ``datadir``?
   bout::JacobianExportKind

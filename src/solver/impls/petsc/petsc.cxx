@@ -103,8 +103,16 @@ PetscErrorCode FormScaledFunctionForColoring(void* UNUSED(snes), Vec U, Vec DU,
 // Compute a time-step using the PID solver. For use with TSPSEUDO.
 PetscErrorCode pid_timestep(TS ts, PetscReal* newdt, void* ctx) {
   PetscFunctionBegin;
-  // Call default implementation to perform necessary updates between timesteps
-  TSPseudoTimeStepDefault(ts, newdt, ctx);
+  // The default implementation evaluates the residual at the current state.
+  // Call it only on the first step: it is the only place that sets the
+  // initial residual norm that TSPSEUDO's frtol test divides by. On later
+  // steps that evaluation would cost one RHS call per step for nothing,
+  // because the PID controller below sets the timestep.
+  PetscInt step_number = 0;
+  PetscCall(TSGetStepNumber(ts, &step_number));
+  if (step_number == 0) {
+    PetscCall(TSPseudoTimeStepDefault(ts, newdt, nullptr));
+  }
   auto* s = static_cast<PetscSolver*>(ctx);
   PetscReal timestep;
   TSGetTimeStep(s->ts, &timestep);
@@ -117,6 +125,59 @@ PetscErrorCode pid_timestep(TS ts, PetscReal* newdt, void* ctx) {
   };
   (*newdt) = s->pid(timestep, nl_its, s->max_timestep);
   PetscFunctionReturn(0);
+}
+
+// Called by TS before each step (not before retries within a step).
+// Saves the state at the start of the step, as SnesSolver copies snes_x
+// into x0.
+PetscErrorCode petsc_prestep(TS ts) {
+  PetscFunctionBegin;
+  void* ctx = nullptr;
+  PetscCall(TSGetApplicationContext(ts, &ctx));
+  auto* s = static_cast<PetscSolver*>(ctx);
+  Vec x = nullptr;
+  PetscCall(TSGetSolution(ts, &x));
+  PetscCall(VecCopy(x, s->x0));
+  PetscCall(TSGetTime(ts, &s->t0));
+  s->solve_attempt = 0;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// Called by SNES at the start of every nonlinear solve. TSPSEUDO retries a
+// failed solve from the iterate the failure left behind; SnesSolver instead
+// restores the state at the start of the step and applies its linear
+// predictor again with the reduced timestep. This reproduces that, and the
+// Jacobian persistence switching that SnesSolver does at the top of each
+// attempt.
+PetscErrorCode petsc_initial_guess(SNES snes, Vec x, void* ctx) {
+  PetscFunctionBegin;
+  auto* s = static_cast<PetscSolver*>(ctx);
+
+  if (s->solve_attempt > 0) {
+    // The previous attempt in this step failed: SnesSolver recalculates the
+    // Jacobian for the retry
+    PetscCall(SNESSetLagJacobianPersists(snes, PETSC_FALSE));
+    s->persist_jac_lag_off = false;
+  } else if (s->persist_jac_lag_off) {
+    // Persistence was switched off after the last step; keep it off once
+    s->persist_jac_lag_off = false;
+  } else {
+    PetscCall(SNESSetLagJacobianPersists(snes, static_cast<PetscBool>(s->jacobian_persists)));
+  }
+  ++(s->solve_attempt);
+
+  // Start from the state at the start of the step
+  PetscCall(VecCopy(s->x0, x));
+
+  if (s->predictor and (s->time1 > 0.0)) {
+    // Linear extrapolation from (time1, x1) and (t0, x0), as SnesSolver:
+    // x <- x0 + beta * (x0 - x1),  beta = dt / (t0 - time1)
+    PetscReal dt = 0.0;
+    PetscCall(TSGetTimeStep(s->ts, &dt));
+    const BoutReal beta = dt / (s->t0 - s->time1);
+    PetscCall(VecAXPBY(x, -beta, 1. + beta, s->x1));
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 // Compute IJacobian = dF/dU + a dF/dUdot
@@ -151,59 +212,71 @@ PetscErrorCode solver_ijacobian_color(TS ts, PetscReal t, Vec U, Vec Udot,
 // This function is called by the TS object every internal timestep
 // It is responsible for triggering interpolation and output at
 // the output time interval.
-PetscErrorCode PetscMonitor(TS ts, PetscInt UNUSED(step), PetscReal t, Vec X, void* ctx) {
+PetscErrorCode PetscMonitor(TS ts, PetscInt step, PetscReal t, Vec X, void* ctx) {
   PetscFunctionBegin;
 
   auto* s = static_cast<PetscSolver*>(ctx);
 
-  // SNES failure counter is only reset when TSSolve is called
-  static PetscInt prev_snes_failures = 0;
-  PetscInt snes_failures;
-  TSGetSNESFailures(s->ts, &snes_failures);
-  snes_failures -= prev_snes_failures;
-  prev_snes_failures += snes_failures;
-
-  // Rolling average of recent failures
-  s->recent_failure_rate *= 1. - s->last_failure_weight;
-  for (int i = 0; i < snes_failures; ++i) {
-    s->recent_failure_rate += s->last_failure_weight;
-    s->recent_failure_rate += 1. - s->last_failure_weight;
+  // TSSolve calls the monitor at the top of each step and once more after
+  // the last one, so the same accepted state can arrive twice
+  if (step == s->last_monitored_step) {
+    PetscFunctionReturn(PETSC_SUCCESS);
   }
+  s->last_monitored_step = step;
 
-  PetscReal timestep;
-  if (s->scale_vars or s->diagnose) {
-    s->updateResiduals(t, X);
-    TSGetTimeStep(s->ts, &timestep);
-  }
-
-  if (s->scale_vars) {
-    // FIXME: I think this is where the updates SHOULD go, although in SnesSolver they actually go after assessing for rescaling
-    s->change_since_rescale += s->global_residual * timestep;
-    ++(s->steps_since_rescale);
-    if (s->change_since_rescale > s->rescale_threshold
-        or s->steps_since_rescale == s->rescale_period) {
-      PetscCall(s->rescale());
-      s->change_since_rescale = 0.;
-      s->steps_since_rescale = 0;
+  if (step == 0) {
+    // Initial state: SnesSolver computes the residual here, before any step
+    if (s->scale_vars or s->diagnose) {
+      PetscCall(s->updateResiduals(t, X));
     }
+    if (s->diagnose) {
+      output.write("\n    Residual: {}\n", s->global_residual);
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
   }
+
+  // Failed solves in the step just taken. The TS counter is only reset
+  // when TSSolve is called.
+  PetscInt total_failures = 0;
+  PetscCall(TSGetSNESFailures(ts, &total_failures));
+  const PetscInt snes_failures = total_failures - s->snes_failures_seen;
+  s->snes_failures_seen = total_failures;
+
+  // Rolling average of recent failures, updated once per solve attempt as
+  // SnesSolver does: each failure, then the solve that succeeded
+  for (PetscInt i = 0; i < snes_failures; ++i) {
+    s->recent_failure_rate =
+        s->recent_failure_rate * (1. - s->last_failure_weight) + s->last_failure_weight;
+  }
+  s->recent_failure_rate *= 1. - s->last_failure_weight;
+
+  // The timestep of the step just taken
+  const BoutReal dt = t - s->t0;
+
+  if (s->predictor) {
+    // Save previous values: x1 <- x0
+    PetscCall(VecCopy(s->x0, s->x1));
+    s->time1 = s->t0;
+  }
+
+  if (s->scale_vars or s->diagnose) {
+    PetscCall(s->updateResiduals(t, X));
+  }
+  s->change_since_rescale += s->global_residual * dt;
+  ++(s->steps_since_rescale);
+
+  SNESConvergedReason reason;
+  PetscCall(SNESGetConvergedReason(s->snes, &reason));
+  int nl_its = 0;
+  PetscCall(SNESGetIterationNumber(s->snes, &nl_its));
+  int lin_its = 0;
+  PetscCall(SNESGetLinearSolveIterations(s->snes, &lin_its));
 
   if (s->diagnose) {
-    // Print diagnostic information.
-    // Using the same format at the SNES solver
-
-    SNESConvergedReason reason;
-    SNESGetConvergedReason(s->snes, &reason);
-
-    // Get number of iterations
-    int nl_its;
-    SNESGetIterationNumber(s->snes, &nl_its);
-    int lin_its;
-    SNESGetLinearSolveIterations(s->snes, &lin_its);
-
+    // Print diagnostic information, in the same format as SnesSolver
     output.print("\r"); // Carriage return for printing to screen
-    output.write("Time: {}, timestep: {}, nl iter: {}, lin iter: {}, reason: {}", t,
-                 timestep, nl_its, lin_its, static_cast<int>(reason));
+    output.write("Time: {}, timestep: {}, nl iter: {}, lin iter: {}, reason: {}", t, dt,
+                 nl_its, lin_its, static_cast<int>(reason));
     if (snes_failures > 0) {
       output.write(", SNES failures: {}", snes_failures);
     }
@@ -211,55 +284,65 @@ PetscErrorCode PetscMonitor(TS ts, PetscInt UNUSED(step), PetscReal t, Vec X, vo
     output.write("    Residual: {}\n", s->global_residual);
   }
 
-  if (t < s->next_output) {
-    // Not reached output time yet => return
-    PetscFunctionReturn(0);
+  // As SnesSolver's lin_its / nl_its > 0.5 * maxl, without dividing by zero
+  if ((nl_its == 0) ? (lin_its > 0)
+                    : (static_cast<BoutReal>(lin_its) / nl_its > 0.5 * s->maxl)) {
+    // Recompute Jacobian if number of linear iterations is too high
+    PetscCall(SNESSetLagJacobianPersists(s->snes, PETSC_FALSE));
+    s->persist_jac_lag_off = true;
   }
 
-  PetscReal tfinal;
-  static int i = 0;
-
-#if PETSC_VERSION_GE(3, 8, 0)
-  PetscCall(TSGetMaxTime(ts, &tfinal));
-#else
-  PetscCall(TSGetDuration(ts, nullptr, &tfinal));
-#endif
-
-  // Duplicate the solution vector X into a work vector
-  Vec interpolatedX;
-  PetscCall(VecDuplicate(X, &interpolatedX));
-
-  // The internal timestepper may have stepped over multiple output times
-  while (s->next_output <= t && s->next_output <= tfinal) {
-    BoutReal output_time = t;
+  // The step may have passed one or more output times. As SnesSolver does,
+  // write the linear interpolation between the states at the start and the
+  // end of the step, at each output time.
+  while ((s->outputs_done < s->getNumberOutputSteps()) and (s->next_output <= t)) {
+    const BoutReal output_time = s->next_output;
     if (s->interpolate) {
-      // FIXME: Not all TS methods support interpolation (e.g., pseudo doesn't). Should we implement this ourself instad?
-      int ierr = TSInterpolate(ts, s->next_output, interpolatedX);
-      if (ierr != PETSC_SUCCESS) {
-
+      if (TSInterpolate(ts, output_time, s->output_x) != PETSC_SUCCESS) {
         throw BoutException("This PETSc TS does not support interpolation. Use a "
                             "different method or set solver:interpolate=false");
       }
-      output_time = s->next_output;
+    } else {
+      // output_x <- alpha * x0 + (1 - alpha) * X, alpha = (t - output_time) / dt
+      const BoutReal alpha = (t - output_time) / dt;
+      PetscCall(VecCopy(X, s->output_x));
+      PetscCall(VecAXPBY(s->output_x, alpha, 1. - alpha, s->x0));
     }
 
-    // Place the interpolated values into the global variables
-    const PetscScalar* x;
-    PetscCall(VecGetArrayRead(interpolatedX, &x));
-    s->load_vars(const_cast<BoutReal*>(x));
-    PetscCall(VecRestoreArrayRead(interpolatedX, &x));
+    // Put the result into the variables, in physical units
+    PetscCall(s->toPhysicalState(s->output_x, s->output_phys));
+    const PetscScalar* xdata = nullptr;
+    PetscCall(VecGetArrayRead(s->output_phys, &xdata));
+    s->load_vars(const_cast<BoutReal*>(xdata));
+    PetscCall(VecRestoreArrayRead(s->output_phys, &xdata));
 
-    if (s->call_monitors(output_time, ++i, s->getNumberOutputSteps()) != 0) {
+    try {
+      s->run_rhs(output_time); // Run RHS to calculate auxilliary variables
+    } catch (BoutException& e) {
+      output_error.write("ERROR: BoutException thrown: {}\n", e.what());
+      // Abort simulation. There is no way to recover unless
+      // all processors throw an exception at the same point.
+      BoutComm::abort(1);
+    }
+
+    ++(s->outputs_done);
+    if (s->call_monitors(output_time, s->outputs_done, s->getNumberOutputSteps()) != 0) {
       PetscFunctionReturn(1);
     }
-
-    s->next_output = output_time + s->getOutputTimestep();
+    s->next_output += s->getOutputTimestep();
   }
 
-  // Done with vector, so destroy it
-  PetscCall(VecDestroy(&interpolatedX));
+  // Rescale variables before the next step, as SnesSolver does at the top
+  // of each step
+  if (s->scale_vars
+      and (s->change_since_rescale > s->rescale_threshold
+           or s->steps_since_rescale == s->rescale_period)) {
+    PetscCall(s->rescale(X));
+    s->change_since_rescale = 0.;
+    s->steps_since_rescale = 0;
+  }
 
-  PetscFunctionReturn(0);
+  PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 PetscSolver::PetscSolver(Options* opts)
@@ -333,7 +416,7 @@ PetscSolver::PetscSolver(Options* opts)
       jacobian_persists(
           (*options)["jacobian_persists"]
               .doc("Re-use Jacobian and preconditioner across nonlinear solves")
-              .withDefault<bool>(true)),
+              .withDefault<bool>(false)),
       use_coloring((*options)["use_coloring"]
                        .doc("Use matrix coloring to calculate Jacobian?")
                        .withDefault<bool>(true)),
@@ -359,6 +442,14 @@ PetscSolver::PetscSolver(Options* opts)
       asinh_vars((*options)["asinh_vars"]
                      .doc("Apply asinh() to all variables?")
                      .withDefault<bool>(false)),
+      predictor((*options)["predictor"]
+                    .doc("Start each nonlinear solve from a linear extrapolation of "
+                         "the last two steps? (TSPSEUDO only)")
+                    .withDefault<bool>(true)),
+      max_snes_failures((*options)["max_snes_failures"]
+                            .doc("Abort after this many consecutive failed nonlinear "
+                                 "solves (TSPSEUDO only)")
+                            .withDefault(10)),
       save_jacobian((*options)["save_jacobian"]
                         .doc("Save PETSc Jacobian diagnostics to datadir")
                         .withDefault<bool>(false)),
@@ -369,6 +460,10 @@ PetscSolver::PetscSolver(Options* opts)
 PetscSolver::~PetscSolver() {
   VecDestroy(&u);
   VecDestroy(&f);
+  VecDestroy(&x0);
+  VecDestroy(&x1);
+  VecDestroy(&output_x);
+  VecDestroy(&output_phys);
   MatDestroy(&Jfd);
   MatDestroy(&Jmf);
   TSDestroy(&ts);
@@ -433,7 +528,6 @@ void PetscSolver::maybeExportJacobian(Mat system_jacobian, Vec x_solver) {
 int PetscSolver::init() {
 
   Solver::init();
-  ASSERT0(!scale_vars);
 
   nlocal = getLocalN(); // Number of evolving variables on this processor
 
@@ -455,6 +549,15 @@ int PetscSolver::init() {
 
   // Create a vector to contain the RHS
   PetscCall(VecDuplicate(u, &f));
+
+  // State at the start of each step, and the output states
+  PetscCall(VecDuplicate(u, &x0));
+  PetscCall(VecDuplicate(u, &output_x));
+  PetscCall(VecDuplicate(u, &output_phys));
+  if (predictor) {
+    // Storage for the state at the start of the previous step
+    PetscCall(VecDuplicate(u, &x1));
+  }
 
   if (scale_vars) {
     // Storage for var factors, one per evolving variable
@@ -554,19 +657,25 @@ int PetscSolver::init() {
     // Recover from step rejections
     PetscCall(TSSetMaxStepRejections(ts, PETSC_UNLIMITED));
   } else {
-    // In some version of PETSc, TSPseudo doesn't support unlimited failures.
-    PetscCall(TSSetMaxStepRejections(ts, 50));
+    // TSPSEUDO retries a step at most this many times. As SnesSolver's
+    // max_snes_failures, this counts consecutive failed solves.
+    PetscCall(TSSetMaxStepRejections(ts, max_snes_failures));
   }
 
   // Set the current solution
   PetscCall(TSSetSolution(ts, u));
+  // Save the state at the start of each step, for retries, the predictor
+  // and output interpolation
+  PetscCall(TSSetPreStep(ts, petsc_prestep));
   // Allow TS to step over the final time
   // Note: This does not affect intermediate outputs, that
   //       are always interpolated (in PetscMonitor)
   if (interpolate) {
     PetscCall(TSSetExactFinalTime(ts, TS_EXACTFINALTIME_INTERPOLATE));
   } else {
-    PetscCall(TSSetExactFinalTime(ts, TS_EXACTFINALTIME_MATCHSTEP));
+    // Step over the final time, as SnesSolver does, and interpolate the
+    // output in PetscMonitor
+    PetscCall(TSSetExactFinalTime(ts, TS_EXACTFINALTIME_STEPOVER));
   }
   PetscCall(TSMonitorSet(ts, PetscMonitor, this, nullptr));
 
@@ -606,6 +715,13 @@ int PetscSolver::init() {
 #if PETSC_VERSION_GE(3, 8, 0)
     SNESSetForceIteration(snes, PETSC_TRUE);
 #endif
+
+    if (ts_type == TSPSEUDO) {
+      // Set the first guess of every solve as SnesSolver does
+      PetscCall(SNESSetComputeInitialGuess(snes, petsc_initial_guess, this));
+      // Enable checking for domain errors in Jacobian evaluation, as SnesSolver
+      PetscCall(SNESSetCheckJacobianDomainError(snes, PETSC_TRUE));
+    }
 
     // Re-use Jacobian
     // Note: If the 'Amat' Jacobian is matrix free, SNESComputeJacobian
@@ -776,17 +892,22 @@ int PetscSolver::init() {
   return 0;
 }
 
-PetscErrorCode PetscSolver::rescale() {
+PetscErrorCode PetscSolver::rescale(Vec x) {
   // Individual variable scaling
   // Note: If variables are rescaled then the Jacobian columns
   //       need to be scaled or recalculated
   int istart = 0;
   int iend = 0;
-  VecGetOwnershipRange(u, &istart, &iend);
+  VecGetOwnershipRange(x, &istart, &iend);
 
-  // Take ownership of snes_x and var_scaling_factors data
+  // Take ownership of the state and var_scaling_factors data
   PetscScalar* u_data = nullptr;
-  PetscCall(VecGetArray(u, &u_data));
+  PetscCall(VecGetArray(x, &u_data));
+  PetscScalar* x1_data = nullptr;
+  if (x1 != nullptr) {
+    // The predictor's history must stay in the same units as the state
+    PetscCall(VecGetArray(x1, &x1_data));
+  }
   PetscScalar* var_scaling_factors_data = nullptr;
   PetscCall(VecGetArray(var_scaling_factors, &var_scaling_factors_data));
 
@@ -796,12 +917,18 @@ PetscErrorCode PetscSolver::rescale() {
     const PetscScalar norm =
         BOUTMAX(std::abs(u_data[i]), rtol / var_scaling_factors_data[i]);
     u_data[i] /= norm;
+    if (x1_data != nullptr) {
+      x1_data[i] /= norm;
+    }
     var_scaling_factors_data[i] *= norm;
   }
 
   // Restore vector underlying data
   PetscCall(VecRestoreArray(var_scaling_factors, &var_scaling_factors_data));
-  PetscCall(VecRestoreArray(u, &u_data));
+  if (x1_data != nullptr) {
+    PetscCall(VecRestoreArray(x1, &x1_data));
+  }
+  PetscCall(VecRestoreArray(x, &u_data));
 
   if (diagnose) {
     // Print maximum and minimum scaling factors
@@ -812,8 +939,12 @@ PetscErrorCode PetscSolver::rescale() {
     output.write("Var scaling: {} -> {}\n", min_scale, max_scale);
   }
 
-  /// TODO: Decide whether we even want the option of letting lagged Jacobians persist.
-  // PetscCall(SNESSetLagJacobianPersists(snes, PETSC_FALSE));
+  // Force recalculation of the Jacobian, as SnesSolver does. The flag keeps
+  // the next solve from switching persistence back on.
+  if (snes != nullptr) {
+    PetscCall(SNESSetLagJacobianPersists(snes, PETSC_FALSE));
+    persist_jac_lag_off = true;
+  }
 
   return PETSC_SUCCESS;
 }
@@ -828,13 +959,21 @@ PetscErrorCode PetscSolver::run() {
   if (scale_vars) {
     steps_since_rescale = 0;
     change_since_rescale = 0.;
-    PetscCall(rescale());
+    PetscCall(rescale(u));
   }
 
   // Run the PETSc time integrator
   // The PetscMonitor function is responsible for regular outputs
   recent_failure_rate = 0.;
   CHKERRQ(TSSolve(ts, u));
+
+  TSConvergedReason ts_reason;
+  PetscCall(TSGetConvergedReason(ts, &ts_reason));
+  if (ts_reason < 0) {
+    // As SnesSolver returns after max_snes_failures consecutive failures
+    output.write("TS stopped: {}. Aborting.\n", TSConvergedReasons[ts_reason]);
+    PetscFunctionReturn(1);
+  }
 
   PetscFunctionReturn(0);
 }
