@@ -170,7 +170,8 @@ PetscErrorCode petsc_initial_guess(SNES snes, Vec x, void* ctx) {
     // Persistence was switched off after the last step; keep it off once
     s->persist_jac_lag_off = false;
   } else {
-    PetscCall(SNESSetLagJacobianPersists(snes, static_cast<PetscBool>(s->jacobian_persists)));
+    PetscCall(
+        SNESSetLagJacobianPersists(snes, static_cast<PetscBool>(s->jacobian_persists)));
   }
   ++(s->solve_attempt);
 
@@ -208,13 +209,35 @@ PetscErrorCode solver_ijacobian(TS, BoutReal, Vec, Vec, PetscReal shift, Mat J, 
 
 PetscErrorCode solver_ijacobian_color(TS ts, PetscReal t, Vec U, Vec Udot,
                                       PetscReal shift, Mat J, Mat B, void* ctx) {
+  PetscFunctionBegin;
   auto* solver = static_cast<PetscSolver*>(ctx);
   solver->shift = shift;
 
-  PetscErrorCode err =
-      TSComputeIJacobianDefaultColor(ts, t, U, Udot, shift, J, B, nullptr);
+  // As SNESComputeJacobianDefaultColor does: when the nonlinear solver's
+  // residual vector already holds the residual at U, hand it to the
+  // colouring, which otherwise evaluates it again (one RHS call per build).
+  // TSSUNDIALS has no SNES.
+  if (solver->snes != nullptr) {
+    MatFDColoring color = nullptr;
+    PetscCall(PetscObjectQuery((PetscObject)B, "TSMatFDColoring", (PetscObject*)&color));
+    Vec x = nullptr;
+    Vec rhs = nullptr;
+    PetscCall(SNESGetSolution(solver->snes, &x));
+    PetscCall(SNESGetRhs(solver->snes, &rhs));
+    PetscBool same = PETSC_FALSE;
+    if (x != nullptr) {
+      PetscCall(VecEqual(U, x, &same));
+    }
+    if ((color != nullptr) and (rhs == nullptr) and same) {
+      Vec F = nullptr;
+      PetscCall(SNESGetFunction(solver->snes, &F, nullptr, nullptr));
+      PetscCall(MatFDColoringSetF(color, F));
+    }
+  }
+
+  PetscCall(TSComputeIJacobianDefaultColor(ts, t, U, Udot, shift, J, B, nullptr));
   solver->maybeExportJacobian(B, U);
-  return err;
+  PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 // This function is called by the TS object every internal timestep
@@ -273,12 +296,15 @@ PetscErrorCode PetscMonitor(TS ts, PetscInt step, PetscReal t, Vec X, void* ctx)
   s->change_since_rescale += s->global_residual * dt;
   ++(s->steps_since_rescale);
 
-  SNESConvergedReason reason;
-  PetscCall(SNESGetConvergedReason(s->snes, &reason));
+  // TSSUNDIALS has no SNES: report no iterations
+  SNESConvergedReason reason = SNES_CONVERGED_ITERATING;
   int nl_its = 0;
-  PetscCall(SNESGetIterationNumber(s->snes, &nl_its));
   int lin_its = 0;
-  PetscCall(SNESGetLinearSolveIterations(s->snes, &lin_its));
+  if (s->snes != nullptr) {
+    PetscCall(SNESGetConvergedReason(s->snes, &reason));
+    PetscCall(SNESGetIterationNumber(s->snes, &nl_its));
+    PetscCall(SNESGetLinearSolveIterations(s->snes, &lin_its));
+  }
 
   if (s->diagnose) {
     // Print diagnostic information, in the same format as SnesSolver
@@ -293,8 +319,9 @@ PetscErrorCode PetscMonitor(TS ts, PetscInt step, PetscReal t, Vec X, void* ctx)
   }
 
   // As SnesSolver's lin_its / nl_its > 0.5 * maxl, without dividing by zero
-  if ((nl_its == 0) ? (lin_its > 0)
-                    : (static_cast<BoutReal>(lin_its) / nl_its > 0.5 * s->maxl)) {
+  if ((s->snes != nullptr)
+      and ((nl_its == 0) ? (lin_its > 0)
+                         : (static_cast<BoutReal>(lin_its) / nl_its > 0.5 * s->maxl))) {
     // Recompute Jacobian if number of linear iterations is too high
     PetscCall(SNESSetLagJacobianPersists(s->snes, PETSC_FALSE));
     s->persist_jac_lag_off = true;
